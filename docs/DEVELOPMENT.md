@@ -65,6 +65,7 @@ build/Mixime.app/Contents/MacOS/Mixime --rime "haodemingtianjian"     # 看 Rime
 build/Mixime.app/Contents/MacOS/Mixime --english "how about you"      # 整句英文识别
 build/Mixime.app/Contents/MacOS/Mixime --order json zhangsan [--learned] # 「abc」候选排第几（--learned：当作上次按原样上屏过）
 build/Mixime.app/Contents/MacOS/Mixime --ai-cache-test                # 模型结果缓存：存、取、过期、键不同不命中
+build/Mixime.app/Contents/MacOS/Mixime --swap-test                    # 安装时的对调（只在临时目录里，不碰系统）
 OPENAI_API_KEY=... build/Mixime.app/Contents/MacOS/Mixime --test "haodemingtianjian" 微信   # 调模型：[App] [光标前] [已选开头] [光标后]
 MIXIME_HOME=/tmp/fresh build/Mixime.app/Contents/MacOS/Mixime --rime "rq"  # 用空目录模拟新机器
 ```
@@ -98,6 +99,7 @@ MIXIME_HOME=/tmp/fresh build/Mixime.app/Contents/MacOS/Mixime --rime "rq"  # 用
 - **装之前就开着的 App 不一定要重开。** 新电脑上「文本编辑」从 11-12 起一直开着，它的名单缓存在 0.9.17 删掉的那批里，删后马上重建、里面有了 Mixime，不重开就能切过去打字。README 里「切不到或闪退就重开那个 App」留着当后备（微信没测过）
 - **结束正在运行的 Mixime 后，当时连着它的 App 可能不再连它**：新电脑上排查时 kill 过 Mixime，当时正连着它的 Claude 之后一直用不了 Mixime，重开 Claude 才好；当时没连着的 App 不受影响。升级时安装程序会强制结束旧版，当时连着旧版的 App 可能也会这样（推断，没验证）。README 里写了「重开那个 App」
 - **排查输入法启动**：`defaults write com.apple.imklaunchagent IMKLaunchAgentGeneralDebugging -bool YES`，再重启 `imklaunchagent`，系统日志里能看到它启动输入法的请求参数；用完 `defaults delete com.apple.imklaunchagent IMKLaunchAgentGeneralDebugging`。注意 `imklaunchagent` 日志里的 `LaunchInputMethod() Error, status=-50` 是 `com.apple.PressAndHold` 的，不是 Mixime 的（这两条都是新电脑那边查出来的）
+- **升级时不能让 `~/Library/Input Methods/Mixime.app` 消失，哪怕几秒。** 0.9.19 及以前的安装程序先删旧版再复制新版（约 50 MB）。2026-11-30 一台公司管理的 macOS 15.6.1 从 0.9.17 升级 0.9.19 后，菜单栏的输入法菜单里没有了 Mixime：装完 1 分多钟时系统输入法清单里整个没有它，全局缓存 `com.apple.IntlDataCache.le.kbdx` 重建后又有了、`enabled=1`，`com.apple.inputsources` 里也是启用的，重启 TextInputMenuAgent 也没用，在系统设置里删了再加才好。推断：空档里系统把它从菜单用的启用名单里拿掉了，之后没有新的「启用」事件，菜单不刷新。这台电脑以前只升版本号的重装没出过（可能复制得快、空档短）。0.9.20 起（`Installer.install`）：先复制到 `~/Library/Caches/local.mixime.inputmethod.Mixime/install/`，在那里改修改时间、去隔离标记，再结束旧版，用 `renamex_np(…, RENAME_SWAP)` 一次对调，最后删掉换下来的旧版；对调失败才退回先删再移（日志 `install: swap failed`）。这台电脑上装 36 时每 2 毫秒查一次，路径一次都没消失。是否真能避免菜单丢失，要在出过问题的那台电脑上再升级一次才知道
 
 ## 调提示词和评测
 

@@ -219,29 +219,34 @@ enum Installer {
         let fm = FileManager.default
         // 0. 先从旧版接过 key（要在覆盖旧版之前）
         let carried = carryKeys()
-        // 1. 退出正在运行的旧版本（系统下次用到时会启动新版本）
+        // 1. 先把新版完整复制到暂存目录，在那里改好修改时间、去掉「从网上下载」标记。
+        //    以前是先删掉装好的那份再复制，中间有几秒「输入法」文件夹里没有 Mixime：系统趁这时把它从菜单用的启用名单里拿掉，
+        //    新版装好后偏好设置里还记着「已启用」，菜单却不刷新，要在系统设置里删了再加（2026-11-30 一台公司管理的
+        //    macOS 15.6.1 从 0.9.17 升级 0.9.19 时出过）。现在装好的那份这个路径一刻都不消失
+        let installing = source.standardizedFileURL.path != destination.standardizedFileURL.path
+        var staged: URL?
+        if installing {
+            let dir = stagingDirectory
+            try? fm.removeItem(at: dir)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let copy = dir.appendingPathComponent(destination.lastPathComponent)
+            try fm.copyItem(at: source, to: copy)
+            prepareCopy(copy)
+            staged = copy
+        } else {
+            prepareCopy(destination)
+        }
+        // 2. 退出正在运行的旧版本（系统下次用到时会启动新版本）
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
         where app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             app.forceTerminate()
         }
-        // 2. 复制
-        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if source.standardizedFileURL.path != destination.standardizedFileURL.path {
-            if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
-            try fm.copyItem(at: source, to: destination)
+        // 3. 换上新版：和装好的那份一次对调，再删掉换下来的旧版
+        if let staged {
+            try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try replace(destination, with: staged)
+            try? fm.removeItem(at: stagingDirectory)
         }
-        // 把修改时间改成现在：复制会保留原来的时间，系统重新注册时发现 App 的修改时间不比它记得的新，就不重新读，
-        // 新版（或者上次没装完之后重装的同一版）不会出现在输入法列表里（2026-11-29 这台电脑上出过，改了时间再注册就好了）
-        for path in [destination, destination.appendingPathComponent("Contents"),
-                     destination.appendingPathComponent("Contents/Info.plist")] {
-            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: path.path)
-        }
-        // 3. 去掉「从网上下载」标记，否则系统不让输入法运行（这是本机签名、没有苹果公证的程序）
-        let xattr = Process()
-        xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        xattr.arguments = ["-dr", "com.apple.quarantine", destination.path]
-        try? xattr.run()
-        xattr.waitUntilExit()
         // 4. 注册，等系统列得出来
         if source.standardizedFileURL.path != destination.standardizedFileURL.path { unregister(source) }
         registerAndWait()
@@ -258,6 +263,43 @@ enum Installer {
         for (kind, key) in carried where KeyStore.read(kind) != key { _ = KeyStore.save(key, kind) }
         Log.write("installed to \(destination.path)" + (carried.isEmpty ? "" : " (kept \(carried.count) api keys)"))
         return carried.count
+    }
+
+    /// 安装时的暂存目录：和「输入法」文件夹在同一块磁盘（都在 ~/Library 下），对调才能一步完成；不放在「输入法」文件夹里，免得被当成另一份输入法
+    static var stagingDirectory: URL {
+        destination.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Caches/\(bundleID)/install")
+    }
+
+    /// 把修改时间改成现在（复制会保留原来的时间，系统重新注册时发现 App 的修改时间不比它记得的新，就不重新读，
+    /// 新版不会出现在输入法列表里，2026-11-29 出过），去掉「从网上下载」标记（否则系统不让这个没有苹果公证的输入法运行）
+    private static func prepareCopy(_ app: URL) {
+        for path in [app, app.appendingPathComponent("Contents"), app.appendingPathComponent("Contents/Info.plist")] {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path.path)
+        }
+        let xattr = Process()
+        xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        xattr.arguments = ["-dr", "com.apple.quarantine", app.path]
+        try? xattr.run()
+        xattr.waitUntilExit()
+    }
+
+    /// 用 staged 换掉 destination，destination 这个路径一刻都不消失：已经有的话一次对调（renamex_np 交换模式），
+    /// 换下来的旧版留在 staged 的位置、由调用方删掉；还没有的话直接移过去。对调不支持时退回「先删再移」，日志里记一条
+    static func replace(_ destination: URL, with staged: URL) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: destination.path) else {
+            try fm.moveItem(at: staged, to: destination)
+            return
+        }
+        if renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP)) == 0 {
+            try? fm.removeItem(at: staged)  // 现在这里是换下来的旧版
+            Log.write("install: swapped in the new copy")
+            return
+        }
+        Log.write("install: swap failed (errno \(errno)), removing the old copy first")
+        try fm.removeItem(at: destination)
+        try fm.moveItem(at: staged, to: destination)
     }
 
     /// 系统里属于 Mixime 的输入源：输入法本身（不能直接选）和「简体中文」模式（菜单里选的就是它）

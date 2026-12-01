@@ -162,6 +162,38 @@ if let i = CommandLine.arguments.firstIndex(of: "--test"), i + 1 < CommandLine.a
     exit(0)
 }
 
+// 不碰系统测安装时的「对调」（Installer.replace）：只在临时目录里用两个假的 App 目录。Mixime --swap-test
+if CommandLine.arguments.contains("--swap-test") {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mixime-swap-test")
+    setenv("MIXIME_HOME", root.appendingPathComponent("home").path, 1)  // 日志也写到临时目录
+    try? fm.removeItem(at: root)
+    let dest = root.appendingPathComponent("Input Methods/Fake.app")
+    let staged = root.appendingPathComponent("Caches/install/Fake.app")
+    func make(_ app: URL, _ text: String) {
+        try? fm.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try? text.write(to: app.appendingPathComponent("Contents/version"), atomically: true, encoding: .utf8)
+    }
+    func version(_ app: URL) -> String? { try? String(contentsOf: app.appendingPathComponent("Contents/version"), encoding: .utf8) }
+    var failed = 0
+    func check(_ name: String, _ ok: Bool) { print((ok ? "✓ " : "✗ ") + name); if !ok { failed += 1 } }
+    make(dest, "old")
+    make(staged, "new")
+    do { try Installer.replace(dest, with: staged) } catch { check("对调没有报错（\(error)）", false) }
+    check("装好的位置换成了新版", version(dest) == "new")
+    check("换下来的旧版删掉了", !fm.fileExists(atPath: staged.path))
+    try? fm.removeItem(at: dest)
+    make(staged, "first")
+    do { try Installer.replace(dest, with: staged) } catch { check("第一次安装没有报错（\(error)）", false) }
+    check("第一次安装：直接移过去", version(dest) == "first" && !fm.fileExists(atPath: staged.path))
+    Log.flush()
+    let log = (try? String(contentsOf: root.appendingPathComponent("home/ime.log"), encoding: .utf8)) ?? ""
+    check("日志里是「对调」，不是退回先删再移", log.contains("swapped in the new copy") && !log.contains("swap failed"))
+    try? fm.removeItem(at: root)
+    print(failed == 0 ? "全部通过" : "\(failed) 项没通过")
+    exit(failed == 0 ? 0 : 1)
+}
+
 // 不联网测模型结果缓存（存、取、过期、键不同不命中、条数上限）和「按原样上屏」的判断：Mixime --ai-cache-test
 if CommandLine.arguments.contains("--ai-cache-test") {
     var failed = 0

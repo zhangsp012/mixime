@@ -1,0 +1,91 @@
+# 原始按键	期望结果（多个答案用 || 隔开）	App（可选）	最近输入历史（可选，多条用 // 隔开）
+# 把你自己平时真实会打的句子加进来，这个测试集才有意义。
+# 按真实习惯打：词内拼音连着打，逗号、问号自己打，空格只是偶尔用来隔开英文。
+# 期望结果按默认的 --punct auto 写：模型自己整理标点。分句加「，」、并列词加「、」、问句加「？」；句末「。」只在邮件、文档这类场景加，聊天和场景未知时不加。
+
+# —— 基本混输 ——
+lianggechangjing macos he ios	两个场景 macOS 和 iOS
+wojintianyaoqukai meeting	我今天要去开 meeting
+zhege feature xuyaojintian ship	这个 feature 需要今天 ship
+bangwokanyixiazhege PR	帮我看一下这个 PR
+mingtiande demo gaichengxiawusandian	明天的 demo 改成下午三点 || 明天的 demo 改成下午 3 点
+niba code push dao github shang	你把 code push 到 GitHub 上
+zhege api de latency taigaole	这个 API 的 latency 太高了
+xiawuyiqi review yixia	下午一起 review 一下
+zhege bug wolai fix	这个 bug 我来 fix
+wojintianyaoqukaimeeting	我今天要去开 meeting
+let me think about it	let me think about it
+ok, wozhidaole	ok，我知道了 || OK，我知道了
+zhejianyifushilvsede	这件衣服是绿色的
+
+# —— 拼音和英文都说得通，要看语境 ——
+wohenyiqiqu	我和你一起去
+womenjiademenhuaile	我们家的门坏了
+you can try zhegefangfa	you can try 这个方法
+long time no see, zuijinzenmeyang	long time no see，最近怎么样？ || long time no see, 最近怎么样？
+zhetiaolonghenchang	这条龙很长
+bazhetiaoxiaoxi pin yixia	把这条消息 pin 一下
+
+# —— 拼音打错 ——
+wojintainyaoqukai meeting	我今天要去开 meeting
+zhgeewentihenyanzhong	这个问题很严重
+woxainzaimeikong	我现在没空
+mingtainjian	明天见
+zhegefnaganbuxing	这个方案不行
+wozaigongsjiaban	我在公司加班
+xiexienidebnagzhu	谢谢你的帮助
+shijainbugoule	时间不够了
+womenmingtianzaitan	我们明天再谈
+
+# —— 英文拼错 ——
+mingtiande meetng gaiqile	明天的 meeting 改期了
+zhege fucntion you bug	这个 function 有 bug
+woyao delpoy dao production	我要 deploy 到 production
+qing check yixia emial	请 check 一下 email
+zhege reuqest shibaile	这个 request 失败了
+
+# —— 大小写、专有名词、数字 ——
+wode iphone he macbook doumeidianle	我的 iPhone 和 MacBook 都没电了
+zhege json geshibudui	这个 JSON 格式不对
+wozaiyong vscode xie python	我在用 VS Code 写 Python || 我在用 VSCode 写 Python
+zhegebanbenshi v2	这个版本是 v2
+wo3diandao	我 3 点到 || 我3点到
+
+# —— 分句（用户打了逗号或空格） ——
+birushuo jiushiwozhejuhua, wokeyizhijiedawan	比如说就是我这句话，我可以直接打完 || 比如说，就是我这句话，我可以直接打完
+haode, meiwenti	好的，没问题
+haode meiwenti	好的，没问题
+
+# —— 写代码的场景、词表 ——
+kubectl get pods kanyixiazhuangtai	kubectl get pods 看一下状态	Terminal
+handleordercreated limianyouge bug	handleOrderCreated 里面有个 bug	VS Code · orders-service — handler.go
+wozaigaishuxuguandedaima	我在改鼠须管的代码
+
+# —— 要靠输入历史才能判断的 ——
+order svc de log wokanle	orders-service 的 log 我看了	Slack	我在排查 orders-service 的超时问题
+getuserbyid yaojiage cache	getUserById 要加个 cache	Slack	getUserById 返回了 null // 应该是缓存没命中
+tamingtianbulailema?	她明天不来了吗？	微信	小王说她明天请假
+redis de ttl shecheng 5 fenzhong	Redis 的 TTL 设成 5 分钟	Slack	我们用 Redis 做缓存
+nizhixingyixia delpoy.sh	你执行一下 deploy.sh	Slack	部署脚本放在 deploy.sh 里
+
+# —— 自动整理标点（用户没打标点） ——
+haodemeiwenti	好的，没问题
+nimenjidianxiaban	你们几点下班？
+womingtianqubeijinghoutianhuilai	我明天去北京，后天回来
+nizhidaotaweishenmeimeilaima	你知道他为什么没来吗？ || 你知道她为什么没来吗？
+wodaojiale	我到家了	微信
+maileniunaimianbaohejidan	买了牛奶、面包和鸡蛋
+xiexienindehuifu womenxiazhouzaiyueshijian	谢谢您的回复，我们下周再约时间。	Mail
+zhegewentiwoxiangleyixia haishibuxing	这个问题我想了一下，还是不行
+
+# —— 容易认错的词：英文缩写、同音词、少见词 ——
+zhegeyoumeiyuanbaojiama	这个有美元报价吗？ || 这个有美元报价吗	Slack	客户问能不能用外币结算
+aikeyibangwozongjieyixiazhegewendangma	AI 可以帮我总结一下这个文档吗？ || AI 可以帮我总结一下这个文档吗	Slack	我们组最近在试用 AI 写周报
+meiyourenchulaizhezhangzhaopianshishui	没有认出来这张照片是谁 || 没有认出来这张照片是谁？	微信
+zhegeliebiaozenmefanye, nengyongshagnxiajiantouma	这个列表怎么翻页，能用上下箭头吗？	Slack	列表太长了，一屏放不下
+
+# —— 英文语法和数字 ——
+I am here yesterday	I was here yesterday
+she dont like it	she doesn't like it || She doesn't like it
+we has a meeting tomorrow	we have a meeting tomorrow || We have a meeting tomorrow
+Can you come at 10 am?	Can you come at 10 am? || Can you come at 10 AM?

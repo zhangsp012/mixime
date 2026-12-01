@@ -1,0 +1,52 @@
+# 留出测试集：格式和 testset.tsv 一样，也按真实习惯打。
+# 调提示词时只看 testset.tsv 的错题；这个文件只看总分，用来检查改动是不是只对那几句有效（过拟合）。
+# 不要照着这里的错题改提示词。
+
+# —— 基本混输 ——
+jintiande standup quxiaole	今天的 standup 取消了
+woxianquchifan, huitouzaishuo	我先去吃饭，回头再说
+zhege ticket woyijing assign geinile	这个 ticket 我已经 assign 给你了
+bangwodingyixiamingtiandehuiyishi	帮我订一下明天的会议室
+wozai android he windows shang douceshiguo	我在 Android 和 Windows 上都测试过
+zhege docker image taidale	这个 Docker image 太大了 || 这个 docker image 太大了
+woyaoqukaiyige zoom huiyi	我要去开一个 Zoom 会议
+zhejuhuadeyisishishenme?	这句话的意思是什么？
+shoudao, womashangkan	收到，我马上看
+
+# —— 拼音和英文都说得通 ——
+niba zhege issue close yixia	你把这个 issue close 一下
+tashiwode mentor	他是我的 mentor || 她是我的 mentor
+womenyiqiquba	我们一起去吧
+zhege tag yao merge dao main	这个 tag 要 merge 到 main
+womeiyoubanfa	我没有办法
+
+# —— 拼音打错 ——
+wojinwanbuhiujiale	我今晚不回家了
+zhegexiangmuhenzhongyoa	这个项目很重要
+niknadaowodexiaoxilema?	你看到我的消息了吗？
+dajaixinkule	大家辛苦了
+
+# —— 英文拼错 ——
+qingba zhege brnach shandiao	请把这个 branch 删掉
+wozaixie documantation	我在写 documentation
+zhege reponse taimanle	这个 response 太慢了
+
+# —— 代码场景、要靠历史判断 ——
+paymentsvc de jiekou guale	payment-service 的接口挂了	Slack	payment-service 最近老超时
+nikanyixia fetchuserprofile de fanhuizhi	你看一下 fetchUserProfile 的返回值	Slack	fetchUserProfile 在登录后调用
+paoyixia npm run biuld	跑一下 npm run build	Terminal
+max_retry_count gaicheng 3	max_retry_count 改成 3	VS Code	max_retry_count 现在是 5
+tajintianqingjiale	他今天请假了	微信	小李说他家里有点事
+config.yaml lide timeout taiduan	config.yaml 里的 timeout 太短
+
+# —— 自动整理标点（用户没打标点） ——
+wanshangchishenme	晚上吃什么？
+wozaiditieshangdaolegeinidadianhua	我在地铁上，到了给你打电话
+jintianxiayubuyaowangledaisan	今天下雨，不要忘了带伞
+tamenzoulema	他们走了吗？ || 她们走了吗？
+fujianshihetong qingqianzihouhuichuan	附件是合同，请签字后回传。	Mail
+
+# —— 英文语法和数字 ——
+he go to work yesterday	he went to work yesterday || He went to work yesterday
+this are my laptop	this is my laptop || This is my laptop
+I have meeting at 3 pm	I have a meeting at 3 pm || I have a meeting at 3 PM

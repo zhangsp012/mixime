@@ -1,0 +1,8 @@
+# 示例词表：换成你自己的常用词、人名、产品名、项目里的标识符。
+# terms/ 目录下所有 .txt 都会被加载，每行一个。
+# 代码里的标识符可以用 python3 terms.py scan 你的代码目录 自动生成。
+handleOrderCreated
+Rime
+鼠须管
+雾凇拼音
+Squirrel

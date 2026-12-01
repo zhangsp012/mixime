@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.db
+ime/build/
+ime/build.log
+ime/dist/

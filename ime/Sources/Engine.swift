@@ -64,6 +64,12 @@ struct Settings {
     ]
     var contextBeforeChars = 200  // 给模型看光标前多少字
     var contextAfterChars = 80    // 给模型看光标后多少字（在句子中间插入时；紧挨着的一小段最有用，也省钱）
+    // 提示词里的「历史高频词」：去掉常用英文词、大小写合并后，至少出现 frequentTermsMinCount 次的，最多 frequentTermsMax 个
+    // （0 = 不放）。以前是 200 个，混进了 the、can、you 这类词（用户 2026-12-11 反馈）
+    var frequentTermsMax = 80
+    var frequentTermsMinCount = 3
+    // 每天让模型把这些词再筛一遍（TermFilter.swift；用户 2026-12-11 要的，和写死的常用词表一起用）
+    var filterTermsWithModel = true
     var readWindowTitle = true    // 读当前窗口的标题给模型（要辅助功能权限，见 WindowTitle.swift；用户 2026-11-28 定默认开）
     var launchAtLogin = true      // 登录时就启动 Mixime（见 LoginItem.swift；用户 2026-11-28 要求）
     /// 这些模型（按前缀）的请求里带上 Rime 的整句首选当参考。强模型会挑着用：terra 在难句上 58% → 100%，
@@ -131,6 +137,9 @@ struct Settings {
             if let v = obj["blocked_apps"] as? [String] { s.blockedApps.formUnion(v) }
             if let v = obj["context_before_chars"] as? Int { s.contextBeforeChars = v }
             if let v = obj["context_after_chars"] as? Int { s.contextAfterChars = v }
+            if let v = obj["frequent_terms_max"] as? Int { s.frequentTermsMax = max(0, v) }
+            if let v = obj["frequent_terms_min_count"] as? Int { s.frequentTermsMinCount = max(1, v) }
+            if let v = obj["filter_terms_with_model"] as? Bool { s.filterTermsWithModel = v }
             if let v = obj["read_window_title"] as? Bool { s.readWindowTitle = v }
             if let v = obj["launch_at_login"] as? Bool { s.launchAtLogin = v }
             if let v = obj["rime_hint_models"] as? [String] { s.rimeHintModels = v }
@@ -228,6 +237,7 @@ final class Engine {
     private let schema: Any
     private var systemPrompt = ""
     private var builtAt = Date.distantPast
+    private var loggedTermCounts = (-1, -1)
     private var apiKeys: [KeyStore.Kind: String] = [:]
     private let lock = NSLock()
     private let session: URLSession
@@ -248,10 +258,27 @@ final class Engine {
         lock.lock(); defer { lock.unlock() }
         guard force || Date().timeIntervalSince(builtAt) > 60 else { return }
         settings = Settings.load()
-        let terms = Store.shared.terms()
+        let filter = settings.filterTermsWithModel ? TermFilter.shared : nil
+        let (terms, fromHistory, candidates) = Store.shared.terms(frequentMinCount: settings.frequentTermsMinCount,
+                                                                  frequentMax: settings.frequentTermsMax, filter: filter)
         systemPrompt = template.replacingOccurrences(of: "{terms}",
                                                      with: terms.isEmpty ? "（无）" : terms.joined(separator: "\n"))
         builtAt = Date()
+        // 只记个数，不记词
+        if (terms.count, fromHistory) != loggedTermCounts {
+            loggedTermCounts = (terms.count, fromHistory)
+            Log.write("terms: \(terms.count) in prompt, \(fromHistory) from history"
+                      + " (min \(settings.frequentTermsMinCount), max \(settings.frequentTermsMax)"
+                      + (filter == nil ? "" : ", model-judged \(filter!.judgedCount)") + ")")
+        }
+        // 每天一次让模型筛还没判过的词；判完马上重建提示词。关了 AI 候选时不筛
+        if let filter, settings.aiEnabled {
+            filter.runIfDue(candidates: candidates, ask: { [weak self] words in
+                guard let self else { return words }
+                if self.overBudgetToday() { throw EngineError.badResponse("已到每日上限") }
+                return try await self.filterTerms(words)
+            }, done: { [weak self] in self?.refresh(force: true) })
+        }
     }
 
     /// 单独一把锁：钥匙串弹窗等你点允许时可能卡住好几秒，不能挡住主线程上的 refresh
@@ -365,6 +392,71 @@ final class Engine {
                           model: model, latencyMs: latency)
     }
 
+    /// 词表筛选（TermFilter）用的提示词：只给词，不给句子
+    static let termFilterPrompt = """
+    你在帮一个中英混输输入法整理词表。用户打字时，纠错模型会拿到这张词表，用来认出用户常打的、它自己可能不认识或容易拼错的名字。
+
+    用户消息里每行一个词，是从用户的输入历史里统计出来的英文词和标识符。挑出值得放进词表的：
+    - 产品、App、公司、服务、项目、模型的名字（例如 Figma、Jira、orders-service）
+    - 人名、地名
+    - 代码标识符、文件名、缩写、特殊拼写（例如 getUserById、deploy.sh、k8s）
+    - 行业或公司内部的术语
+
+    不要普通英文单词，不管多常见（例如 issue、review、meeting、build）：纠错模型本来就认识。
+    普通单词如果在这里明显是名字（首字母大写的产品名，例如 Notion、Slack），要留下。拿不准的留下。
+
+    输出 JSON：{"keep": [...]}，只放要留下的词，照原样抄写，不要改写，不要加新词。
+    """
+    static let termFilterSchema: [String: Any] = [
+        "type": "object",
+        "properties": ["keep": ["type": "array", "items": ["type": "string"]]],
+        "required": ["keep"],
+        "additionalProperties": false,
+    ]
+
+    /// 用当前的模型服务筛一批词（自动档用 luna），返回要留下的（只从给的词里挑，大小写不论）。花费照常记进用量
+    func filterTerms(_ words: [String]) async throws -> [String] {
+        let (settings, _) = snapshot()
+        let ep = settings.endpoint(forLetters: 0, spentToday: 0)
+        let apiKey = try key(ep.keyKind)
+        let user = words.joined(separator: "\n")
+        let system = Self.termFilterPrompt
+        let schema = Self.termFilterSchema
+        let start = Date()
+        let (obj, text, usage): ([String: Any], String, Usage)
+        switch ep.style {
+        case "chat": (obj, text, usage) = try await chatCompletions(ep, apiKey, system, user, 30, schema: schema,
+                                                                    schemaName: "mixime_terms")
+        case "messages": (obj, text, usage) = try await messages(ep, apiKey, system, user, "", 30, schema: schema)
+        default: (obj, text, usage) = try await responses(ep, apiKey, system, user, "", 30, schema: schema,
+                                                          schemaName: "mixime_terms", cacheKey: "mixime-terms")
+        }
+        let model = obj["model"] as? String ?? ep.model
+        let cost = Pricing.cost(model: model, input: usage.input, cached: usage.cached, written: usage.written,
+                                output: usage.output, custom: ep.keyKind == .custom ? settings.customPrices : nil)
+        Store.shared.addUsage(model: model, input: usage.input, cached: usage.cached, output: usage.output, cost: cost)
+        let kept = try Self.parseKept(text, from: words)
+        Log.write("terms filter: sent \(words.count), kept \(kept.count), \(Int(Date().timeIntervalSince(start) * 1000))ms"
+                  + " model=\(model) in=\(usage.input) out=\(usage.output) cost=\(String(format: "%.6f", cost))")
+        return kept
+    }
+
+    /// {"keep": [...]} 里、而且在 words 里的词（大小写不论，返回 words 里的写法）。不是这个格式就抛错，免得把词全当成不要
+    static func parseKept(_ content: String, from words: [String]) throws -> [String] {
+        var candidates = [content]
+        if let open = content.firstIndex(of: "{"), let close = content.lastIndex(of: "}"), open < close {
+            candidates.append(String(content[open...close]))
+        }
+        for c in candidates {
+            if let parsed = (try? JSONSerialization.jsonObject(with: Data(c.utf8))) as? [String: Any],
+               let keep = parsed["keep"] as? [String] {
+                let wanted = Set(keep.map { $0.trimmingCharacters(in: .whitespaces).lowercased() })
+                return words.filter { wanted.contains($0.lowercased()) }
+            }
+        }
+        throw EngineError.badResponse("词表筛选的结果不是 {\"keep\": [...]}")
+    }
+
     /// input 是总输入（含 cached 和 written）；written 是这次新写进缓存的（只有 Claude 单独报，OpenAI 记 0）
     private typealias Usage = (input: Int, cached: Int, written: Int, output: Int)
 
@@ -396,7 +488,8 @@ final class Engine {
 
     /// Chat Completions：不支持 json_schema 的网关，自动降级成 json_object、再降级成不限格式
     private func chatCompletions(_ ep: Endpoint, _ key: String, _ system: String, _ user: String,
-                                 _ timeout: Double) async throws -> ([String: Any], String, Usage) {
+                                 _ timeout: Double, schema: Any? = nil,
+                                 schemaName: String = "mixime_result") async throws -> ([String: Any], String, Usage) {
         let probeKey = ep.baseURL + "|" + ep.model
         if chatProbedFor != probeKey { chatTokenParam = "max_tokens"; chatFormatStart = 0; chatProbedFor = probeKey }
         var body: [String: Any] = [
@@ -406,7 +499,7 @@ final class Engine {
         ]
         if let effort = ep.effort { body["reasoning_effort"] = effort }
         let formats: [[String: Any]?] = [
-            ["type": "json_schema", "json_schema": ["name": "mixime_result", "schema": schema, "strict": true]],
+            ["type": "json_schema", "json_schema": ["name": schemaName, "schema": schema ?? self.schema, "strict": true]],
             ["type": "json_object"],
             nil,
         ]
@@ -443,18 +536,18 @@ final class Engine {
     }
 
     private func responses(_ ep: Endpoint, _ key: String, _ system: String, _ slow: String, _ fast: String,
-                           _ timeout: Double) async throws -> ([String: Any], String, Usage) {
+                           _ timeout: Double, schema: Any? = nil, schemaName: String = "mixime_result",
+                           cacheKey: String = "mixime") async throws -> ([String: Any], String, Usage) {
         var body: [String: Any] = [
             "model": ep.model,
             "instructions": system,
-            "input": [["role": "user", "content": [
-                ["type": "input_text", "text": slow],
-                ["type": "input_text", "text": fast],
-            ]]],
-            "text": ["format": ["type": "json_schema", "name": "mixime_result", "schema": schema, "strict": true]],
+            "input": [["role": "user", "content": [slow, fast].filter { !$0.isEmpty }.map {
+                ["type": "input_text", "text": $0]
+            }]],
+            "text": ["format": ["type": "json_schema", "name": schemaName, "schema": schema ?? self.schema, "strict": true]],
             "max_output_tokens": 2048,
             "store": false,                // 不在 OpenAI 那边保存这次对话
-            "prompt_cache_key": "mixime",
+            "prompt_cache_key": cacheKey,
         ]
         if let effort = ep.effort { body["reasoning"] = ["effort": effort] }
         let (code, obj) = try await post(ep, "/responses", key, body, timeout)
@@ -483,16 +576,15 @@ final class Engine {
     /// Claude：请求和 prototype/engine.py 的 ClaudeBackend.build_request 一样（MODEL_PROFILES 也照搬）。
     /// 系统提示词和变化慢的那块都标了缓存（Claude 的缓存要自己标，最少 512 token）
     private func messages(_ ep: Endpoint, _ key: String, _ system: String, _ slow: String, _ fast: String,
-                          _ timeout: Double) async throws -> ([String: Any], String, Usage) {
+                          _ timeout: Double, schema: Any? = nil) async throws -> ([String: Any], String, Usage) {
+        var content: [[String: Any]] = [["type": "text", "text": slow, "cache_control": ["type": "ephemeral"]]]
+        if !fast.isEmpty { content.append(["type": "text", "text": fast]) }
         var body: [String: Any] = [
             "model": ep.model,
             "max_tokens": 2048,
             "system": [["type": "text", "text": system, "cache_control": ["type": "ephemeral"]]],
-            "messages": [["role": "user", "content": [
-                ["type": "text", "text": slow, "cache_control": ["type": "ephemeral"]],
-                ["type": "text", "text": fast],
-            ]]],
-            "output_config": ["effort": ep.effort ?? "low", "format": ["type": "json_schema", "schema": schema]],
+            "messages": [["role": "user", "content": content]],
+            "output_config": ["effort": ep.effort ?? "low", "format": ["type": "json_schema", "schema": schema ?? self.schema]],
         ]
         var headers = ["anthropic-version": Self.anthropicVersion]
         // 思考：Opus 5.5 关不掉，不传（effort low 时基本不思考，输出约 20 个 token）；Sonnet 5.5 用 between_tools 关；Haiku 用 disabled

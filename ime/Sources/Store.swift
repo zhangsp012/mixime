@@ -10,6 +10,7 @@ enum Paths {
     static let history = dir.appendingPathComponent("history.db")
     static let terms = dir.appendingPathComponent("terms")
     static let config = dir.appendingPathComponent("config.json")
+    static let termFilter = dir.appendingPathComponent("term_filter.json")  // 模型对历史高频词的判断（TermFilter）
     static let log = dir.appendingPathComponent("ime.log")
 }
 
@@ -201,29 +202,28 @@ final class Store {
         return lines.joined(separator: "\n")
     }
 
-    /// 历史里反复出现（至少 3 次）的英文词和标识符。对应 History.frequent_terms。
-    func frequentTerms(minCount: Int = 3, limit: Int = 200) -> [String] {
+    /// 历史里反复出现的英文词和标识符（产品名、人名、服务名），放进提示词的词表。对应原型的 History.frequent_terms，
+    /// 但这里还去掉常用英文词、合并大小写（原型没改）。次数和个数由 config.json 的
+    /// frequent_terms_min_count / frequent_terms_max 控制
+    func frequentTerms(minCount: Int, limit: Int) -> [String] {
+        guard limit > 0 else { return [] }
         lock.lock(); defer { lock.unlock() }
         guard let db else { return [] }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, "SELECT text FROM entries", -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
-        var counts: [String: Int] = [:]
-        var order: [String] = []
+        var counter = TermCounter()
         while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let c = sqlite3_column_text(stmt, 0) else { continue }
-            for tok in Text.matches(Text.tokenRegex, in: String(cString: c)) where tok.count >= 3 {
-                if counts[tok] == nil { order.append(tok) }
-                counts[tok, default: 0] += 1
-            }
+            if let c = sqlite3_column_text(stmt, 0) { counter.add(String(cString: c)) }
         }
-        return order.filter { counts[$0]! >= minCount }
-            .sorted { counts[$0]! > counts[$1]! }
-            .prefix(limit).map { $0 }
+        return counter.top(minCount: minCount, limit: limit)
     }
 
-    /// ~/.mixime/terms/*.txt（install.sh 从 prototype/terms 复制过来）+ 历史高频词。
-    func terms() -> [String] {
+    /// ~/.mixime/terms/*.txt（install.sh 从 prototype/terms 复制过来）+ 历史高频词。fromHistory 是其中来自历史的个数。
+    /// 给了 filter 时多取一些候选（frequentMax 的 3 倍、至少 200 个），去掉模型判过不留的，再取前 frequentMax 个；
+    /// candidates 是这批候选，交给 TermFilter 去判还没判过的
+    func terms(frequentMinCount: Int, frequentMax: Int,
+               filter: TermFilter? = nil) -> (terms: [String], fromHistory: Int, candidates: [String]) {
         var seen = Set<String>()
         var out: [String] = []
         let files = (try? FileManager.default.contentsOfDirectory(at: Paths.terms, includingPropertiesForKeys: nil)) ?? []
@@ -234,9 +234,85 @@ final class Store {
                 if !t.isEmpty && !t.hasPrefix("#") && seen.insert(t).inserted { out.append(t) }
             }
         }
-        for t in frequentTerms() where seen.insert(t).inserted { out.append(t) }
-        return out
+        let fromFiles = out.count
+        let pool = frequentTerms(minCount: frequentMinCount, limit: filter == nil || frequentMax == 0 ? frequentMax : max(frequentMax * 3, 200))
+        let picked = frequentMax > 0 ? (filter?.apply(pool) ?? pool).prefix(frequentMax) : []
+        for t in picked where seen.insert(t).inserted { out.append(t) }
+        return (out, out.count - fromFiles, frequentMax > 0 ? pool : [])
     }
+}
+
+/// 统计历史里的英文词：大小写合并后计数（Figma / figma 算一个），跳过常用英文词和 3 个字母以下的
+struct TermCounter {
+    private var total: [String: Int] = [:]            // 小写 → 次数
+    private var forms: [String: [String: Int]] = [:]  // 小写 → 每种写法的次数
+    private var firstSeen: [String: Int] = [:]        // 次数一样时先出现的排前面
+
+    mutating func add(_ text: String) {
+        for tok in Text.matches(Text.tokenRegex, in: text) where tok.count >= 3 {
+            let key = tok.lowercased()
+            if Self.commonEnglish.contains(key) { continue }
+            if firstSeen[key] == nil { firstSeen[key] = firstSeen.count }
+            total[key, default: 0] += 1
+            forms[key, default: [:]][tok, default: 0] += 1
+        }
+    }
+
+    /// 至少出现 minCount 次的，按次数从多到少取前 limit 个。每个词用它最常见的写法；一样多时取带大写字母的
+    /// （多半是专有名词的正确写法）
+    func top(minCount: Int, limit: Int) -> [String] {
+        let keys = total.keys.filter { total[$0]! >= minCount }
+            .sorted { (total[$0]!, -firstSeen[$0]!) > (total[$1]!, -firstSeen[$1]!) }
+        return keys.prefix(max(0, limit)).map { key in
+            forms[key]!.max { a, b in
+                (a.value, a.key == a.key.lowercased() ? 0 : 1, a.key) < (b.value, b.key == b.key.lowercased() ? 0 : 1, b.key)
+            }!.key
+        }
+    }
+
+    /// 不进词表的常用英文词（小写，3 个字母以上；更短的本来就不统计）。这些词模型本来就认识，列进提示词只占位置；
+    /// you、can、she、men 这类同时也是拼音的，列出来还可能让模型把拼音打成英文。收的是虚词、代词、助动词、
+    /// 常用动词和副词，以及缩写被切开后的前半截（don't → don）。这张表里不放名词，名词都留在词表里：产品名、人名正是要让模型知道的，
+    /// 而且产品名常常就是普通名词（Slack、Zoom、Notion）。只去掉最泛的几个（thing、time、way…）
+    static let commonEnglish: Set<String> = [
+        // 冠词、连词、介词
+        "the", "and", "but", "nor", "for", "yet", "via", "per", "with", "without", "within", "from", "into", "onto",
+        "upon", "about", "above", "below", "after", "before", "again", "against", "among", "around", "between",
+        "during", "through", "under", "until", "over", "off", "out", "than", "then", "because", "since", "unless",
+        "although", "though", "while", "whether", "either", "neither", "however", "therefore", "also", "too",
+        // 代词、限定词
+        "you", "your", "yours", "yourself", "she", "her", "hers", "herself", "him", "his", "himself", "its", "itself",
+        "our", "ours", "ourselves", "they", "them", "their", "theirs", "themselves", "mine", "myself", "this", "that",
+        "these", "those", "who", "whom", "whose", "what", "which", "when", "where", "why", "how", "all", "any", "both",
+        "each", "every", "few", "many", "more", "most", "much", "some", "such", "other", "another", "same", "own",
+        "one", "two", "three", "first", "last", "next", "something", "anything", "nothing", "everything", "someone",
+        "anyone", "everyone", "nobody", "somebody", "everybody",
+        // 助动词、be / have / do
+        "are", "was", "were", "been", "being", "have", "has", "had", "having", "does", "did", "doing", "done",
+        "can", "could", "will", "would", "shall", "should", "may", "might", "must", "need", "ought",
+        // 缩写被切开后的前半截
+        "don", "doesn", "didn", "isn", "aren", "wasn", "weren", "won", "wouldn", "couldn", "shouldn", "haven",
+        "hasn", "hadn", "mustn", "needn", "let",
+        // 常用动词
+        "get", "got", "gets", "getting", "make", "made", "makes", "making", "take", "took", "taken", "takes", "give",
+        "gave", "given", "gives", "come", "came", "comes", "coming", "goes", "going", "gone", "went", "say", "said",
+        "says", "see", "saw", "seen", "know", "knew", "known", "think", "thought", "want", "wanted", "like", "liked",
+        "look", "looks", "looking", "use", "used", "uses", "using", "find", "found", "tell", "told", "ask", "asked",
+        "try", "tried", "trying", "feel", "felt", "keep", "kept", "put", "mean", "means", "meant", "seem", "seems",
+        "help", "show", "shown", "call", "called", "work", "works", "working", "start", "started", "stop", "run",
+        "running", "set", "add", "added", "read", "write", "wrote", "written", "open", "close", "check", "change",
+        "changed", "leave", "left", "turn", "move", "play", "hear", "heard", "send", "sent", "wait", "thank", "thanks",
+        "please", "sorry", "hope",
+        // 常用形容词、副词
+        "not", "now", "yes", "very", "just", "only", "even", "ever", "never", "always", "often", "sometimes",
+        "usually", "already", "still", "here", "there", "well", "really", "actually", "probably", "maybe", "perhaps",
+        "quite", "rather", "enough", "almost", "else", "away", "back", "down", "far", "soon", "today", "tomorrow",
+        "yesterday", "good", "great", "better", "best", "bad", "worse", "worst", "new", "old", "big", "small",
+        "little", "long", "high", "low", "right", "wrong", "sure", "able", "different", "important", "real", "true",
+        "false", "full", "easy", "hard", "fine", "nice", "okay", "hello", "hey",
+        // 常用名词里最泛的几个
+        "thing", "things", "time", "times", "way", "ways", "day", "days", "people", "lot", "lots", "kind", "part",
+    ]
 }
 
 /// 和 prototype/engine.py 里同名逻辑保持一致的文字处理。

@@ -25,6 +25,8 @@
 - `read_window_title`：读当前窗口的标题（会话名、文件名）给模型，默认开。要辅助功能权限，见下面「数据」
 - `rime_hint_models`：发给这些模型（按前缀匹配）时，请求里带上 Rime 的整句首选当参考，默认 `["gpt-6.1-terra", "claude-sonnet", "claude-opus"]`。强模型会挑着用（terra 在难句上 58% → 100%）；luna 会照抄 Rime 的错，所以默认不给它
 - `context_before_chars` / `context_after_chars`：给模型看光标前、后多少字。光标后只在一段话中间插入时才有，最坏情况每次多约 100 个 token（luna 约 0.001 美分）
+- `frequent_terms_max` / `frequent_terms_min_count`：提示词词表里的「历史高频词」，最多放几个（默认 80，0 表示不放）、至少出现几次（默认 3）。统计时去掉 the、you、can 这类常用英文词（`Store.swift` 的 `TermCounter.commonEnglish`），大小写合并后计数（Figma / figma 算一个，用最常见的写法）。日志里只记个数（`terms: … from history`）
+- `filter_terms_with_model`：每天最多一次，把还没判过的历史高频词（只发词，不发句子，一次最多 300 个）交给当前的模型服务（自动档用 luna），留下产品名、人名、标识符、术语，去掉模型本来就认识的普通英文词（issue、review、build……）。默认开，和上面写死的常用词表一起用。判断存在 `~/.mixime/term_filter.json`（权限 600，`true` 留、`false` 不留），判过的词不再发，新词判之前先留着；想全部重判就删掉这个文件。花费记进用量（Opus 一次约 $0.005～0.02，luna 不到 $0.0001）；关了 AI 候选、到了每日上限时不筛，失败后一小时内不重试。日志：`terms filter: sent N, kept K`。`Mixime --filter-terms 词…` 用临时目录试一批词（`MIXIME_MODEL` 换模型）
 - 手动换成别的模型时一起写 `effort`：`gpt-6.2-sol` 这类不支持 `"none"`，要写 `"low"`
 - `"model": "claude-opus-5-5"`（菜单里的「Claude Opus」）：`claude-` 开头的模型发给 Claude 的 Messages API，用单独的 Claude key。请求和原型 `engine.py` 的 `ClaudeBackend` 一样：effort 默认 low（Claude 没有 none），Opus 5.5 的思考关不掉、不传 thinking，Sonnet 5.5 用 `between_tools` 关思考，Haiku 用 `disabled`；系统提示词和变化慢的那块标了缓存（5 分钟），被安全分类器误拒时服务端自动换模型重试（`fallbacks: "default"`，Haiku 不支持）。菜单里选 Opus 时，每日上限不到 $1 会自动调到 $1
 

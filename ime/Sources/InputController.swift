@@ -199,12 +199,16 @@ final class MiximeInputController: IMKInputController {
         Engine.shared.updateConfig(["provider": "custom"])
     }
 
-    private static let budgetChoices = [0.10, 0.20, 0.50, 1.00]
-    private static let budgetActions = [#selector(setBudget10), #selector(setBudget20), #selector(setBudget50), #selector(setBudget100)]
+    // $2、$5 是 0.9.21 加的：用 Opus 时一天 $1 不够（用户 2026-12-11）
+    static let budgetChoices = [0.10, 0.20, 0.50, 1.00, 2.00, 5.00]
+    static let budgetActions = [#selector(setBudget10), #selector(setBudget20), #selector(setBudget50),
+                                        #selector(setBudget100), #selector(setBudget200), #selector(setBudget500)]
     @objc private func setBudget10(_ sender: Any?) { setBudget(0.10) }
     @objc private func setBudget20(_ sender: Any?) { setBudget(0.20) }
     @objc private func setBudget50(_ sender: Any?) { setBudget(0.50) }
     @objc private func setBudget100(_ sender: Any?) { setBudget(1.00) }
+    @objc private func setBudget200(_ sender: Any?) { setBudget(2.00) }
+    @objc private func setBudget500(_ sender: Any?) { setBudget(5.00) }
 
     private func setBudget(_ value: Double) {
         Engine.shared.updateConfig(["daily_budget_usd": value])

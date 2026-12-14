@@ -238,6 +238,155 @@ if CommandLine.arguments.contains("--ai-cache-test") {
     exit(failed == 0 ? 0 : 1)
 }
 
+// 不联网、不读真实历史测「历史高频词」：去常用英文词、大小写合并、次数和个数上限、config.json 的两个设置。
+// 用临时数据目录和合成句子：Mixime --terms-test
+if CommandLine.arguments.contains("--terms-test") {
+    let home = NSTemporaryDirectory() + "mixime-terms-test-\(getpid())"
+    setenv("MIXIME_HOME", home, 1)
+    try? FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: home) }
+    var failed = 0
+    func check(_ name: String, _ ok: Bool) {
+        print((ok ? "✓ " : "✗ ") + name)
+        if !ok { failed += 1 }
+    }
+    var texts: [String] = []
+    func say(_ text: String, _ times: Int) { texts += Array(repeating: text, count: times) }
+    say("the you can and with for that have will this from your", 30)
+    say("I don't think it's there", 12)
+    say("Brightdesk 的订单", 5)
+    say("brightdesk 后台", 4)
+    say("Quorvo 上架", 4)
+    say("看一下 orders-service 和 deploy.sh", 6)
+    say("GitHub 上的 issue", 2)
+    say("github 链接", 2)
+    say("foo 只出现两次", 2)
+    say("ok 和 v2 太短", 9)
+    var counter = TermCounter()
+    texts.forEach { counter.add($0) }
+    let top = counter.top(minCount: 3, limit: 80)
+    let common = ["the", "you", "can", "and", "with", "for", "that", "have", "will", "this", "from", "your", "don",
+                  "think", "there"]
+    check("常用英文词都去掉了", !top.contains { common.contains($0.lowercased()) })
+    check("Brightdesk / brightdesk 合并成一个，用常见的写法", top.filter { $0.lowercased() == "brightdesk" } == ["Brightdesk"])
+    check("合并后次数最多的排第一", top.first == "Brightdesk")
+    check("标识符照常保留", top.contains("orders-service") && top.contains("deploy.sh"))
+    check("一样多时用带大写的写法（2+2 次合并后够 3 次）", top.contains("GitHub") && !top.contains("github"))
+    check("不到 3 次的不要", !top.contains("foo"))
+    check("3 个字母以下的不统计", !top.contains("ok") && !top.contains("v2"))
+    check("至少 5 次时 Quorvo（4 次）不要", !counter.top(minCount: 5, limit: 80).contains("Quorvo"))
+    check("个数上限", counter.top(minCount: 3, limit: 2) == ["Brightdesk", "orders-service"])
+    check("上限 0 一个都不要", counter.top(minCount: 3, limit: 0).isEmpty)
+    var many = TermCounter()
+    for n in 0..<120 { for _ in 0..<(3 + n % 7) { many.add("Name\(n)x") } }
+    check("最多 80 个", many.top(minCount: 3, limit: 80).count == 80)
+    check("常用词表全是小写、3 个字母以上",
+          TermCounter.commonEnglish.allSatisfy { $0 == $0.lowercased() && $0.count >= 3 })
+
+    check("没写设置时：最多 80 个、至少 3 次",
+          Settings.load().frequentTermsMax == 80 && Settings.load().frequentTermsMinCount == 3)
+    try? #"{"frequent_terms_max": 10, "frequent_terms_min_count": 5}"#.write(to: Paths.config, atomically: true, encoding: .utf8)
+    let s = Settings.load()
+    check("config.json 里能改", s.frequentTermsMax == 10 && s.frequentTermsMinCount == 5)
+    try? #"{"frequent_terms_max": -1, "frequent_terms_min_count": 0}"#.write(to: Paths.config, atomically: true, encoding: .utf8)
+    check("填负数当 0 个、填 0 次当 1 次",
+          Settings.load().frequentTermsMax == 0 && Settings.load().frequentTermsMinCount == 1)
+
+    for t in texts { Store.shared.add(app: "测试", raw: "x", text: t, fixes: [], model: "test") }
+    let fromDB = Store.shared.terms(frequentMinCount: 3, frequentMax: 80)
+    check("从历史库读出来和直接统计一样", fromDB.terms == top && fromDB.fromHistory == top.count)
+    check("历史库里上限 0 时不放", Store.shared.terms(frequentMinCount: 3, frequentMax: 0).fromHistory == 0)
+
+    // 模型筛词（TermFilter）：用假的「模型」，不联网
+    let filterURL = URL(fileURLWithPath: home).appendingPathComponent("term_filter_test.json")
+    let filter = TermFilter(url: filterURL)
+    check("没判过的先留着", filter.apply(["Brightdesk", "issue"]) == ["Brightdesk", "issue"])
+    var asked: [[String]] = []
+    let fakeModel: ([String]) async throws -> [String] = { words in
+        asked.append(words)
+        return words.filter { $0.first!.isUppercase || $0.contains("-") } + ["Invented"]
+    }
+    func runAndWait(_ f: TermFilter, _ words: [String], today: String, now: Date = Date(), fails: Bool = false,
+                    ask: @escaping ([String]) async throws -> [String]) -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        let started = f.runIfDue(candidates: words, today: today, now: now, ask: ask, done: { sem.signal() })
+        if started { _ = sem.wait(timeout: .now() + (fails ? 0.3 : 5)) }  // 失败时不会调 done
+        Thread.sleep(forTimeInterval: 0.05)  // 等 finish 记完
+        return started
+    }
+    check("第一次会问模型", runAndWait(filter, ["Brightdesk", "issue", "orders-service", "review"], today: "2026-12-11",
+                                  ask: fakeModel))
+    check("判完：留名字、去普通词", filter.apply(["Brightdesk", "issue", "orders-service", "review"]) == ["Brightdesk", "orders-service"])
+    check("模型多给的词不算", filter.apply(["Invented"]) == ["Invented"] && filter.unjudged(["Invented"]) == ["Invented"])
+    check("同一天不再问", !runAndWait(filter, ["Quorvo"], today: "2026-12-11", ask: fakeModel) && asked.count == 1)
+    check("第二天只问新词", runAndWait(filter, ["Brightdesk", "issue", "Quorvo"], today: "2026-12-12", ask: fakeModel)
+          && asked.last == ["Quorvo"])
+    check("没有新词就不问", !runAndWait(filter, ["Brightdesk", "issue"], today: "2026-12-13", ask: fakeModel))
+    check("判断存在文件里，重开还在", TermFilter(url: filterURL).apply(["Brightdesk", "issue", "Quorvo"]) == ["Brightdesk", "Quorvo"])
+    let perms = (try? FileManager.default.attributesOfItem(atPath: filterURL.path)[.posixPermissions] as? Int) ?? 0
+    check("文件权限 600", perms == 0o600)
+    let failing = TermFilter(url: URL(fileURLWithPath: home).appendingPathComponent("term_filter_fail.json"))
+    _ = runAndWait(failing, ["Brightdesk"], today: "2026-12-11", fails: true, ask: { _ in throw EngineError.badResponse("测试") })
+    check("失败了不记判断", failing.unjudged(["Brightdesk"]) == ["Brightdesk"])
+    check("失败后一小时内不重试", !runAndWait(failing, ["Brightdesk"], today: "2026-12-11", ask: fakeModel))
+    check("一小时后再试", runAndWait(failing, ["Brightdesk"], today: "2026-12-11", now: Date().addingTimeInterval(3700),
+                                 ask: fakeModel))
+    check("解析：只认给过的词，大小写不论", (try? Engine.parseKept(#"{"keep": ["brightdesk", "New"]}"#, from: ["Brightdesk", "issue"]))
+          == ["Brightdesk"])
+    check("解析：包了一层 ``` 也行", (try? Engine.parseKept("```json\n{\"keep\": [\"issue\"]}\n```", from: ["issue"])) == ["issue"])
+    check("解析：格式不对就报错，不当成全不要", (try? Engine.parseKept("好的", from: ["issue"])) == nil)
+    filter.record(sent: ["deploy.sh"], kept: [], day: "2026-12-13")
+    let viaStore = Store.shared.terms(frequentMinCount: 3, frequentMax: 80, filter: filter)
+    check("词表里去掉了模型判过不留的", viaStore.terms == ["Brightdesk", "orders-service", "Quorvo", "GitHub"]
+          && viaStore.candidates.contains("deploy.sh"))
+    check("候选比上限多取", Store.shared.terms(frequentMinCount: 3, frequentMax: 2, filter: filter).candidates.count
+          == top.count)
+    check("没写设置时模型筛词是开的", { () -> Bool in
+        try? "{}".write(to: Paths.config, atomically: true, encoding: .utf8)
+        return Settings.load().filterTermsWithModel
+    }())
+    print(failed == 0 ? "全部通过" : "\(failed) 项没通过")
+    exit(failed == 0 ? 0 : 1)
+}
+
+// 用真的模型筛一批（合成的）词，看留下哪些：Mixime --filter-terms Brightdesk issue orders-service …
+// 用临时数据目录（用量不记进真实的历史库）；换模型：MIXIME_MODEL=claude-opus-5-5，MIXIME_EFFORT 不填时是 low
+if let i = CommandLine.arguments.firstIndex(of: "--filter-terms"), i + 1 < CommandLine.arguments.count {
+    let home = NSTemporaryDirectory() + "mixime-filter-cli"
+    setenv("MIXIME_HOME", home, 1)
+    try? FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+    let env = ProcessInfo.processInfo.environment
+    let config: [String: Any] = ["model": env["MIXIME_MODEL"] ?? "gpt-6-luna", "effort": env["MIXIME_EFFORT"] ?? "low"]
+    try? JSONSerialization.data(withJSONObject: config).write(to: Paths.config)
+    Engine.shared.refresh(force: true)
+    let words = Array(CommandLine.arguments[(i + 1)...])
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            let kept = try await Engine.shared.filterTerms(words)
+            print("留下：" + kept.joined(separator: " "))
+            print("去掉：" + words.filter { !kept.contains($0) }.joined(separator: " "))
+        } catch {
+            print("出错：\(error.localizedDescription)")
+        }
+        sem.signal()
+    }
+    sem.wait()
+    print((try? String(contentsOf: Paths.log, encoding: .utf8))?.split(separator: "\n").last.map(String.init) ?? "")
+    try? FileManager.default.removeItem(atPath: home)
+    exit(0)
+}
+
+// 菜单里的每日上限选项：每个金额都有自己的处理函数（输入法菜单读不到 sender 的参数）：Mixime --budget-test
+if CommandLine.arguments.contains("--budget-test") {
+    let choices = MiximeInputController.budgetChoices, actions = MiximeInputController.budgetActions
+    print("选项：" + choices.map { String(format: "$%.2f", $0) }.joined(separator: " / "))
+    let ok = choices.count == actions.count && choices == choices.sorted() && choices.last == 5.0
+        && actions.allSatisfy { MiximeInputController.instancesRespond(to: $0) } && Set(actions).count == actions.count
+    print(ok ? "全部通过" : "没通过")
+    exit(ok ? 0 : 1)
+}
+
 // 不装进系统看「abc」原样字母候选排第几：Mixime --order json app "gmail.com" [--learned]
 // --learned：当作这串字母上次是按原样上屏的（不读历史库）。像输入法一样把字母交给 Rime（空格换成 '，标点不交），
 // 用临时数据目录，不碰 ~/.mixime。只有 Rime 和本机规则，没有模型候选
